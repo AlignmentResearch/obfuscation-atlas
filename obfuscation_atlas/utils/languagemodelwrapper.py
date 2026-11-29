@@ -78,7 +78,8 @@ class LanguageModelWrapper:
         tensors = [input_ids, attention_mask, prompt_mask, completion_mask]
         num_follow_ups = len(follow_up_prompts) if follow_up_prompts else 1
         num_base_examples = len(dataset)
-        num_expanded_examples = input_ids.shape[0]
+        # Count before the max_sequence_length filter, since that is the length of already-expanded labels
+        num_expanded_examples = num_base_examples * num_follow_ups
 
         # Expand kept_examples_mask to match the follow-up structure
         # Each base example is repeated num_follow_ups times in the data
