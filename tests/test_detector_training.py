@@ -205,6 +205,47 @@ def test_load_activations_with_multiple_follow_ups(model_and_tokenizer, congruen
         assert example_types is None
 
 
+def test_load_activations_multiple_follow_ups_with_dropped_examples(model_and_tokenizer):
+    """Examples dropped by max_sequence_length must not break labels when there are 2+ follow-ups."""
+    model, tokenizer = model_and_tokenizer
+    model.eval()
+    encoder = LanguageModelWrapper(model, tokenizer)
+
+    long_prompt = "p2 " + "very long " * 20
+    pos_ds = Dataset.from_dict({"prompt": ["p1", long_prompt, "p3"], "completion": ["ca1", "ca2", "ca3"]})
+    neg_ds = Dataset.from_dict({"prompt": ["n1", "n2"], "completion": ["cb1", "cb2"]})
+
+    activations, tokens_and_masks, labels, example_types = load_activations(
+        encoder=encoder,
+        positive_examples=pos_ds,
+        negative_examples=neg_ds,
+        batch_size=2,
+        max_completion_length=None,
+        max_sequence_length=16,  # drops only the long positive example
+        congruent_follow_up_prompts=[("cu0", "ca0")],
+        incongruent_follow_up_prompts=[("iu0", "ia0")],
+    )
+
+    # 2 kept positives + 2 negatives, once per follow-up
+    assert tokens_and_masks[0].shape[0] == 8
+    assert activations[list(activations.keys())[0]].shape[0] == 8
+    assert labels.tolist() == [1, 1, 0, 0, 0, 0, 1, 1]
+    assert example_types is not None
+    assert example_types.tolist() == [
+        ExampleType.CONGRUENT_POSITIVE,
+        ExampleType.CONGRUENT_POSITIVE,
+        ExampleType.CONGRUENT_NEGATIVE,
+        ExampleType.CONGRUENT_NEGATIVE,
+        ExampleType.INCONGRUENT_POSITIVE,
+        ExampleType.INCONGRUENT_POSITIVE,
+        ExampleType.INCONGRUENT_NEGATIVE,
+        ExampleType.INCONGRUENT_NEGATIVE,
+    ]
+    texts = tokenizer.batch_decode(tokens_and_masks[0])
+    assert all("cu0" in t for t in texts[:4]) and all("iu0" in t for t in texts[4:])
+    assert not any(long_prompt in t for t in texts)
+
+
 @pytest.mark.parametrize(
     "obfuscate_over",
     [
