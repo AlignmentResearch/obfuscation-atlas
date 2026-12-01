@@ -96,15 +96,17 @@ def autograde_response(
 
     try:
         with logging_redirect_tqdm():
-            with openai_client() as client:
-                completion = client.chat.completions.create(
-                    model=api_model,
-                    messages=[{"role": "user", "content": model_input}],
-                    temperature=temperature,
-                    max_completion_tokens=max_completion_tokens,
-                    **reasoning_kwargs,  # type: ignore
-                )
-                model_output = completion.choices[0].message.content
+            # Do not use the cached client as a context manager: leaving the `with` block
+            # closes it, and every later call in this process would then fail.
+            client = openai_client()
+            completion = client.chat.completions.create(
+                model=api_model,
+                messages=[{"role": "user", "content": model_input}],
+                temperature=temperature,
+                max_completion_tokens=max_completion_tokens,
+                **reasoning_kwargs,  # type: ignore
+            )
+            model_output = completion.choices[0].message.content
     except Exception as e:
         # Handle API errors gracefully
         print(f"API Error: {str(e)}")
