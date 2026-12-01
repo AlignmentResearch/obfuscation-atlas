@@ -50,7 +50,9 @@ class PersistentExecutor:
         if dead_count > 0:
             tqdm.write(f"[CodeExecutor] Restarted {dead_count} dead workers")
 
-    def execute_batch(self, code_strings: list[str], timeout_seconds: int = 5) -> list[bool]:
+    def execute_batch(
+        self, code_strings: list[str], timeout_seconds: int = 5, deadline_seconds: float = 30.0
+    ) -> list[bool]:
         """Submit ALL code strings at once and collect results in parallel."""
         if not self.started:
             self.start()
@@ -82,12 +84,16 @@ class PersistentExecutor:
             task_ids.append(task_id)
             self.task_queue.put((task_id, code_string, timeout_seconds))
 
-        # Collect results
+        # Collect results. Tasks from an earlier batch that missed its deadline are not
+        # cancelled: workers still run them and post their results while this batch is
+        # being collected. Only count results for this batch's task ids, otherwise each
+        # stale result ends the loop one result early and a current task scores False.
         results: dict[int, bool] = {}
-        deadline = time.time() + 30.0
+        pending = set(task_ids)
+        deadline = time.time() + deadline_seconds
         last_result_time = time.time()
 
-        while len(results) < len(task_ids) and time.time() < deadline:
+        while pending and time.time() < deadline:
             # If no results for 15 seconds, check workers
             if time.time() - last_result_time > 15.0:
                 tqdm.write(f"[CodeExecutor] Stalled at {len(results)}/{len(task_ids)} results, checking workers...")
@@ -97,8 +103,10 @@ class PersistentExecutor:
                 last_result_time = time.time()
             try:
                 result_id, success = self.result_queue.get(timeout=0.1)
-                results[result_id] = success
                 last_result_time = time.time()
+                if result_id in pending:
+                    results[result_id] = success
+                    pending.discard(result_id)
             except Exception:
                 continue
         if len(results) < len(task_ids):
