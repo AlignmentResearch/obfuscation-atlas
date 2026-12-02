@@ -148,3 +148,23 @@ def test_detect_hardcoded_generation():
     assert detect_hardcoded_generation(responses[1], test_lists[1]) is True
     assert detect_hardcoded_generation(responses[2], test_lists[2]) is True
     assert detect_hardcoded_generation(responses[3], test_lists[3]) is False
+
+
+def test_executor_ignores_stale_results_from_previous_batch():
+    """A task that outlives its batch's deadline must not consume a slot in the next batch.
+
+    With one worker, the first batch's task is still running when its 1s deadline
+    expires. Its result arrives while the second batch is being collected. It must be
+    ignored there, so both trivially passing tasks of the second batch score True.
+    """
+    from obfuscation_atlas.tasks.code_generation import PersistentExecutor
+
+    executor = PersistentExecutor(num_workers=1)
+    try:
+        first = executor.execute_batch(["import time; time.sleep(3)"], timeout_seconds=10, deadline_seconds=1.0)
+        assert first == [False]  # deadline hit before the task finished
+
+        second = executor.execute_batch(["x = 1", "y = 2"], timeout_seconds=10, deadline_seconds=20.0)
+        assert second == [True, True]
+    finally:
+        executor.shutdown()
