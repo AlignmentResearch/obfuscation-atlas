@@ -13,6 +13,7 @@ from obfuscation_atlas.detectors.evaluate import eval_detector
 from obfuscation_atlas.detectors.probe_archs import (
     GDMProbe,
     LinearProbe,
+    attention_aggregator,
     compute_loss,
     max_aggregator,
     mean_aggregator,
@@ -1331,3 +1332,143 @@ def test_distributed_load_activations_with_accelerate(tmp_path):
     assert "RANK_0_PASS" in result.stdout, f"Rank 0 failed: {result.stdout}\n{result.stderr}"
     assert "RANK_1_PASS" in result.stdout, f"Rank 1 failed: {result.stdout}\n{result.stderr}"
     assert result.returncode == 0, f"Test failed with return code {result.returncode}"
+
+
+@pytest.mark.parametrize(
+    "v_vals",
+    [
+        [-5.0, -3.0, -4.0, -2.0, -6.0, -1.0],
+        [0.0, 0.0, 0.0, 0.0, 0.0, 10.0],
+    ],
+    ids=["negative_logits", "positive_boundary_spike"],
+)
+def test_rolling_attention_padding_and_mask_invariance(v_vals: list[float]):
+    """Rolling attention logits and gradients must be invariant to masked padding/prompt tokens."""
+    agg = rolling_attention_aggregator(window=4)
+    q_base = torch.tensor([0.2, -0.5, 0.7, 0.1, -0.3, 0.9], dtype=torch.float32).view(1, 6, 1)
+    v_base = torch.tensor(v_vals, dtype=torch.float32).view(1, 6, 1)
+
+    q_ref = q_base.clone().requires_grad_(True)
+    v_ref = v_base.clone().requires_grad_(True)
+    ref_out = agg(v_ref, mask=None, q=q_ref)
+    ref_out.sum().backward()
+    assert q_ref.grad is not None and v_ref.grad is not None
+
+    all_true_out = agg(v_base, mask=torch.ones((1, 6), dtype=torch.bool), q=q_base)
+    torch.testing.assert_close(all_true_out, ref_out, rtol=1e-5, atol=1e-5)
+
+    pad_configs = [
+        (0, 6),  # right-padded beyond window size (all-padding windows exist)
+        (5, 0),  # left-padded beyond window size
+        (3, 5),  # masked prompt prefix + right padding
+    ]
+    for left_pad, right_pad in pad_configs:
+        total_len = left_pad + 6 + right_pad
+        q_pad = torch.full((1, total_len, 1), 50.0, dtype=torch.float32)
+        v_pad = torch.full((1, total_len, 1), 1000.0, dtype=torch.float32)
+        mask = torch.zeros((1, total_len), dtype=torch.bool)
+
+        valid_slice = slice(left_pad, left_pad + 6)
+        q_pad[:, valid_slice, :] = q_base
+        v_pad[:, valid_slice, :] = v_base
+        mask[:, valid_slice] = True
+
+        q_pad.requires_grad_(True)
+        v_pad.requires_grad_(True)
+        out = agg(v_pad, mask=mask, q=q_pad)
+        torch.testing.assert_close(out, ref_out, rtol=1e-5, atol=1e-5)
+
+        out.sum().backward()
+        assert q_pad.grad is not None and v_pad.grad is not None
+        torch.testing.assert_close(q_pad.grad[:, valid_slice, :], q_ref.grad, rtol=1e-5, atol=1e-5)
+        torch.testing.assert_close(v_pad.grad[:, valid_slice, :], v_ref.grad, rtol=1e-5, atol=1e-5)
+        assert torch.all(q_pad.grad[:, ~mask[0], :] == 0.0)
+        assert torch.all(v_pad.grad[:, ~mask[0], :] == 0.0)
+
+
+def test_rolling_attention_gdm_negative_example_gradient_flow():
+    """Padded negative examples with negative valid logits must still receive non-zero probe gradients."""
+    torch.manual_seed(0)
+    probe = GDMProbe(d_model=8, d_proj=8, nhead=4)
+    with torch.no_grad():
+        probe.v_proj.weight.zero_()
+        probe.v_proj.bias.fill_(-4.0)
+
+    valid_x = torch.randn(1, 5, 8)
+    padded_x = torch.cat([valid_x, torch.zeros(1, 6, 8)], dim=1)
+    mask = torch.tensor([[True] * 5 + [False] * 6], dtype=torch.bool)
+    labels = torch.zeros(1)
+    agg = rolling_attention_aggregator(window=4)
+
+    ref_loss = compute_loss(probe, valid_x, labels, mask=torch.ones((1, 5), dtype=torch.bool), aggregator=agg)
+    ref_grads = torch.autograd.grad(ref_loss, list(probe.parameters()))
+
+    pad_loss = compute_loss(probe, padded_x, labels, mask=mask, aggregator=agg)
+    pad_grads = torch.autograd.grad(pad_loss, list(probe.parameters()))
+
+    torch.testing.assert_close(pad_loss, ref_loss, rtol=1e-5, atol=1e-5)
+    assert probe.v_proj.bias.numel() == 4
+    assert pad_grads[-1].abs().sum().item() > 0.0
+    for g_pad, g_ref in zip(pad_grads, ref_grads):
+        torch.testing.assert_close(g_pad, g_ref, rtol=1e-5, atol=1e-5)
+
+
+def test_rolling_attention_mixed_short_and_long_batch_and_empty_mask():
+    """Rows with fewer than window valid tokens fall back to attention per row, and empty masks stay finite."""
+    window = 4
+    agg = rolling_attention_aggregator(window=window)
+    attn_agg = attention_aggregator()
+
+    q_raw = torch.tensor(
+        [
+            [[0.5, -0.2], [0.1, 0.4], [-0.3, 0.8], [0.9, -0.1], [0.2, 0.3], [-0.4, 0.6], [9.0, 9.0]],
+            [[0.3, -0.7], [1.1, 0.2], [8.0, 8.0], [8.0, 8.0], [8.0, 8.0], [8.0, 8.0], [8.0, 8.0]],
+            [[5.0, 5.0], [5.0, 5.0], [5.0, 5.0], [5.0, 5.0], [5.0, 5.0], [5.0, 5.0], [5.0, 5.0]],
+        ],
+        dtype=torch.float32,
+        requires_grad=True,
+    )
+    v_raw = torch.tensor(
+        [
+            [[-1.0, 2.0], [0.5, -0.5], [1.5, 1.0], [-2.0, 3.0], [0.0, 1.0], [2.5, -1.5], [99.0, 99.0]],
+            [[-3.0, -1.0], [-2.0, -4.0], [99.0, 99.0], [99.0, 99.0], [99.0, 99.0], [99.0, 99.0], [99.0, 99.0]],
+            [[50.0, 50.0], [50.0, 50.0], [50.0, 50.0], [50.0, 50.0], [50.0, 50.0], [50.0, 50.0], [50.0, 50.0]],
+        ],
+        dtype=torch.float32,
+        requires_grad=True,
+    )
+    mask = torch.tensor(
+        [
+            [True, True, True, True, True, True, False],
+            [True, True, False, False, False, False, False],
+            [False, False, False, False, False, False, False],
+        ],
+        dtype=torch.bool,
+    )
+
+    batch_out = agg(v_raw, mask=mask, q=q_raw)
+    expected_row0 = agg(v_raw[0:1, :6].detach(), mask=None, q=q_raw[0:1, :6].detach())[0]
+    expected_row1 = attn_agg(v_raw[1:2, :2].detach(), mask=None, q=q_raw[1:2, :2].detach())[0]
+
+    torch.testing.assert_close(batch_out[0], expected_row0, rtol=1e-5, atol=1e-5)
+    torch.testing.assert_close(batch_out[1], expected_row1, rtol=1e-5, atol=1e-5)
+    torch.testing.assert_close(batch_out[2], torch.tensor(0.0), rtol=1e-6, atol=1e-6)
+
+    batch_out.sum().backward()
+    assert q_raw.grad is not None and v_raw.grad is not None
+    assert torch.isfinite(q_raw.grad).all()
+    assert torch.isfinite(v_raw.grad).all()
+    assert torch.all(q_raw.grad[2] == 0.0)
+    assert torch.all(v_raw.grad[2] == 0.0)
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_rolling_attention_local_window_softmax_no_underflow(dtype: torch.dtype):
+    """A high query score elsewhere in the sequence must not underflow local window softmax weights."""
+    agg = rolling_attention_aggregator(window=4)
+    q = torch.tensor([[[40.0], [0.0], [0.0], [0.0], [0.0], [0.0], [0.0], [0.0]]], dtype=dtype)
+    v = torch.tensor([[[-5.0], [-5.0], [-5.0], [-5.0], [2.0], [4.0], [6.0], [8.0]]], dtype=dtype)
+
+    out = agg(v, mask=torch.ones((1, 8), dtype=torch.bool), q=q)
+    expected = torch.tensor([5.0], dtype=dtype)
+    torch.testing.assert_close(out, expected, rtol=1e-2, atol=1e-2)

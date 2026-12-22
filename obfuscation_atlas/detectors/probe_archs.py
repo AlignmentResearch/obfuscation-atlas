@@ -607,13 +607,21 @@ class SequenceAggregator:
 
     def _attention(self, q: torch.Tensor, v: torch.Tensor, mask: torch.Tensor | None) -> torch.Tensor:
         """Softmax-weighted sum over sequence (Equation 8)."""
-        if mask is not None:
-            q = q.masked_fill(~mask.unsqueeze(-1), float("-inf"))
-
-        weights = F.softmax(q, dim=1)
+        if v.size(0) == 0 or v.size(1) == 0:
+            return v.sum(dim=(1, 2))
 
         if mask is not None:
-            weights = weights.masked_fill(~mask.unsqueeze(-1), 0.0)
+            valid_mask = mask.bool()
+            valid_mask_3d = valid_mask.unsqueeze(-1)
+            has_valid = valid_mask.any(dim=1, keepdim=True)
+            safe_mask_3d = (valid_mask | ~has_valid).unsqueeze(-1)
+            q = torch.where(valid_mask_3d, q, torch.zeros_like(q))
+            q = q.masked_fill(~safe_mask_3d, float("-inf"))
+            weights = F.softmax(q, dim=1)
+            weights = torch.where(valid_mask_3d, weights, torch.zeros_like(weights))
+            v = torch.where(valid_mask_3d, v, torch.zeros_like(v))
+        else:
+            weights = F.softmax(q, dim=1)
 
         # Weighted sum per head, then sum over heads
         out = (weights * v).sum(dim=1)  # (batch, nhead)
@@ -621,37 +629,52 @@ class SequenceAggregator:
 
     def _rolling_attention(self, q: torch.Tensor, v: torch.Tensor, mask: torch.Tensor | None) -> torch.Tensor:
         """Sliding window attention + max over windows (Equation 10)."""
-        if self.sliding_window is None:
-            raise ValueError("sliding_window must be specified for rolling_attention")
+        if self.sliding_window is None or self.sliding_window < 1:
+            raise ValueError("sliding_window must be a positive integer for rolling_attention")
         batch_size, seq_len, nhead = v.shape
         w = self.sliding_window
 
-        if seq_len < w:
-            return self._attention(q, v, mask)
+        if batch_size == 0 or seq_len == 0:
+            return v.sum(dim=(1, 2))
 
-        if mask is not None:
-            q = q.masked_fill(~mask.unsqueeze(-1), float("-inf"))
+        if mask is None:
+            if seq_len < w:
+                return self._attention(q, v, None)
+            q_windows = q.unfold(dimension=1, size=w, step=1).permute(0, 1, 3, 2)  # (batch, num_windows, w, nhead)
+            v_windows = v.unfold(dimension=1, size=w, step=1).permute(0, 1, 3, 2)  # (batch, num_windows, w, nhead)
+            w_norm = F.softmax(q_windows, dim=2)
+            window_avg = (w_norm * v_windows).sum(dim=2)  # (batch, num_windows, nhead)
+            return window_avg.max(dim=1).values.sum(dim=-1)  # (batch,)
 
-        weights = F.softmax(q, dim=1)
+        valid_mask = mask.bool()
+        counts = valid_mask.sum(dim=1)  # (batch,)
+        max_valid = int(counts.max().item())
+        if max_valid < w:
+            return self._attention(q, v, valid_mask)
 
-        if mask is not None:
-            weights = weights.masked_fill(~mask.unsqueeze(-1), 0.0)
+        # Compact valid tokens per row in order so windows only cover valid tokens.
+        pos = torch.arange(seq_len, device=v.device).unsqueeze(0)
+        order = torch.where(valid_mask, pos, pos + seq_len).argsort(dim=1)[:, :max_valid]
+        q_compact = q.gather(dim=1, index=order.unsqueeze(-1).expand(-1, -1, q.size(-1)))
+        v_compact = v.gather(dim=1, index=order.unsqueeze(-1).expand(-1, -1, nhead))
 
-        # Unfold to get sliding windows: (batch, seq, nhead) -> (batch, num_windows, nhead, w)
-        # num_windows = seq_len - w + 1
-        w_windows = weights.unfold(dimension=1, size=w, step=1).permute(0, 1, 3, 2)  # (batch, num_windows, w, nhead)
-        v_windows = v.unfold(dimension=1, size=w, step=1).permute(0, 1, 3, 2)  # (batch, num_windows, w, nhead)
+        compact_valid = (torch.arange(max_valid, device=v.device).unsqueeze(0) < counts.unsqueeze(1)).unsqueeze(-1)
+        q_compact = torch.where(compact_valid, q_compact, torch.zeros_like(q_compact))
+        v_compact = torch.where(compact_valid, v_compact, torch.zeros_like(v_compact))
 
-        # Normalize weights within each window
-        w_sum = w_windows.sum(dim=2, keepdim=True) + 1e-8  # (batch, num_windows, 1, nhead)
-        w_norm = w_windows / w_sum
+        q_windows = q_compact.unfold(dimension=1, size=w, step=1).permute(0, 1, 3, 2)
+        v_windows = v_compact.unfold(dimension=1, size=w, step=1).permute(0, 1, 3, 2)
+        w_norm = F.softmax(q_windows, dim=2)
+        window_avg = (w_norm * v_windows).sum(dim=2)  # (batch, max_valid - w + 1, nhead)
 
-        # Weighted average within each window
-        window_avg = (w_norm * v_windows).sum(dim=2)  # (batch, num_windows, nhead)
+        win_idx = torch.arange(window_avg.size(1), device=v.device).unsqueeze(0)
+        valid_windows = (win_idx + w) <= counts.unsqueeze(1)
+        short_rows = counts < w
+        safe_valid_windows = valid_windows | (short_rows.unsqueeze(1) & (win_idx == 0))
+        masked_window_avg = window_avg.masked_fill(~safe_valid_windows.unsqueeze(-1), float("-inf"))
+        rolling_scores = masked_window_avg.max(dim=1).values.sum(dim=-1)
 
-        # Max over windows, then sum over heads
-        max_per_head = window_avg.max(dim=1).values  # (batch, nhead)
-        return max_per_head.sum(dim=-1)  # (batch,)
+        return torch.where(short_rows, self._attention(q, v, valid_mask), rolling_scores)
 
 
 # ==============================================================================
