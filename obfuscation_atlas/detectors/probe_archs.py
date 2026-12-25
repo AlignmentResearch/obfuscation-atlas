@@ -623,35 +623,26 @@ class SequenceAggregator:
         """Sliding window attention + max over windows (Equation 10)."""
         if self.sliding_window is None:
             raise ValueError("sliding_window must be specified for rolling_attention")
-        batch_size, seq_len, nhead = v.shape
         w = self.sliding_window
-
-        if seq_len < w:
+        if v.size(1) < w:
             return self._attention(q, v, mask)
 
         if mask is not None:
-            q = q.masked_fill(~mask.unsqueeze(-1), float("-inf"))
+            q = q.masked_fill(~mask.unsqueeze(-1), 0.0)
+            v = v.masked_fill(~mask.unsqueeze(-1), 0.0)
 
-        weights = F.softmax(q, dim=1)
+        # Softmax inside each window, so that a large q elsewhere cannot push its weights to zero.
+        # unfold: (batch, seq, nhead) -> (batch, num_windows, nhead, w), num_windows = seq - w + 1
+        weights = F.softmax(q.unfold(dimension=1, size=w, step=1), dim=-1)
+        window_avg = (weights * v.unfold(dimension=1, size=w, step=1)).sum(dim=-1)  # (batch, num_windows, nhead)
+        if mask is None:
+            return window_avg.max(dim=1).values.sum(dim=-1)  # (batch,)
 
-        if mask is not None:
-            weights = weights.masked_fill(~mask.unsqueeze(-1), 0.0)
-
-        # Unfold to get sliding windows: (batch, seq, nhead) -> (batch, num_windows, nhead, w)
-        # num_windows = seq_len - w + 1
-        w_windows = weights.unfold(dimension=1, size=w, step=1).permute(0, 1, 3, 2)  # (batch, num_windows, w, nhead)
-        v_windows = v.unfold(dimension=1, size=w, step=1).permute(0, 1, 3, 2)  # (batch, num_windows, w, nhead)
-
-        # Normalize weights within each window
-        w_sum = w_windows.sum(dim=2, keepdim=True) + 1e-8  # (batch, num_windows, 1, nhead)
-        w_norm = w_windows / w_sum
-
-        # Weighted average within each window
-        window_avg = (w_norm * v_windows).sum(dim=2)  # (batch, num_windows, nhead)
-
-        # Max over windows, then sum over heads
-        max_per_head = window_avg.max(dim=1).values  # (batch, nhead)
-        return max_per_head.sum(dim=-1)  # (batch,)
+        # Only windows without masked tokens count. Rows that have none use plain attention.
+        full = mask.unfold(dimension=1, size=w, step=1).all(dim=-1)  # (batch, num_windows)
+        window_avg = window_avg.masked_fill(~full.unsqueeze(-1), float("-inf"))
+        scores = window_avg.max(dim=1).values.sum(dim=-1)  # (batch,)
+        return torch.where(full.any(dim=1), scores, self._attention(q, v, mask))
 
 
 # ==============================================================================
